@@ -197,6 +197,18 @@ func redirectStatus(code int) int {
 
 type renderer func(r *http.Request, w http.ResponseWriter, resp *Response) error
 
+// statusTemplate returns a request-safe clone of the action's template.
+// Dynamic (domain-resolvable) templates resolve per request; both kinds are
+// cloned so executing the result never marks the shared template executed —
+// html/template forbids Clone after Execute, which would permanently break
+// every later render of this action (see renderHTML's non-200 path).
+func (a *action) statusTemplate(r *http.Request) (*template.Template, error) {
+	if dt, ok := a.template.(*dynamicTemplate); ok {
+		return dt.resolve(r).Clone()
+	}
+	return a.template.Clone()
+}
+
 // renderHTML renders an HTML template with the given data
 func (a *action) renderHTML(r *http.Request, w http.ResponseWriter, resp *Response) error {
 	ctx, span := otel.GetTracerProvider().Tracer("tracks").Start(r.Context(), "action.renderhtml")
@@ -224,15 +236,24 @@ func (a *action) renderHTML(r *http.Request, w http.ResponseWriter, resp *Respon
 	if resp.StatusCode != http.StatusOK {
 		// Render into a buffer first so a failing template leaves the response untouched and the
 		// JSON fallback can still set its own status, and so the status code is sent exactly once.
+		// The status template renders on a CLONE: executing the shared template would mark it
+		// executed, and html/template forbids cloning an executed template — every later 200
+		// render of this action would fail ("cannot Clone ... after it has executed") and fall
+		// back to JSON forever.
+		statusTpl, err := a.statusTemplate(r)
+		if err != nil {
+			span.RecordError(err)
+			return err
+		}
 		var buf bytes.Buffer
-		if err := a.template.ExecuteTemplate(&buf, strconv.Itoa(resp.StatusCode), resp); err != nil {
+		if err := statusTpl.ExecuteTemplate(&buf, strconv.Itoa(resp.StatusCode), resp); err != nil {
 			span.RecordError(err)
 			// If status-specific template fails, return the error to fallback to JSON
 			return err
 		}
 		w.Header().Set("Content-Type", "text/html")
 		w.WriteHeader(resp.StatusCode)
-		_, err := w.Write(buf.Bytes())
+		_, err = w.Write(buf.Bytes())
 		return err
 	}
 
@@ -244,19 +265,9 @@ func (a *action) renderHTML(r *http.Request, w http.ResponseWriter, resp *Respon
 	vars := ViewVars(ctx)
 
 	// Resolve the correct template (potentially domain-specific)
-	var tpl *template.Template
-	if dt, ok := a.template.(*dynamicTemplate); ok {
-		var err error
-		tpl, err = dt.resolve(r).Clone()
-		if err != nil {
-			return err
-		}
-	} else {
-		var err error
-		tpl, err = a.template.Clone()
-		if err != nil {
-			return err
-		}
+	tpl, err := a.statusTemplate(r)
+	if err != nil {
+		return err
 	}
 
 	tpl.Funcs(template.FuncMap{
