@@ -101,6 +101,20 @@ func TestAction_ErrorTemplateStatusReachesClient(t *testing.T) {
 		assert.Equal(t, "<p>ok</p>", rec.Body.String())
 	})
 
+	// Regression: rendering a non-200 used to execute the SHARED template
+	// directly. html/template forbids Clone after Execute, so every later
+	// 200 render of the same action failed and fell back to JSON — one 404
+	// permanently broke the fragment.
+	t.Run("a non-200 does not poison later 200 renders", func(t *testing.T) {
+		tpl2 := template.Must(template.New("root").Parse(`{{define "page"}}<p>ok</p>{{end}}{{define "404"}}<h1>not found</h1>{{end}}`))
+		tt := testTemplate{tpl2}
+		run(&Response{StatusCode: http.StatusNotFound}, tt)
+		rec := run(&Response{}, tt)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "<p>ok</p>", rec.Body.String())
+		assert.Equal(t, "text/html", rec.Header().Get("Content-Type"))
+	})
+
 	t.Run("redirect is untouched", func(t *testing.T) {
 		rec := run(&Response{Location: "/y"}, testTemplate{tpl})
 		assert.Equal(t, http.StatusSeeOther, rec.Code)
